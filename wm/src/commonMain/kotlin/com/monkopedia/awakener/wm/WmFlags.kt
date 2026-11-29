@@ -903,8 +903,12 @@ object WmFlags {
             "dock (the even split, or what the dock's share leaves), grown back to the split's " +
             "width from its right edge so that it is never moved; " +
             "any other change to the window is the user's and ends the watch at once. The watch " +
-            "runs after the detach has let go of the tree lock, and restarts after each of at " +
-            "most 3 corrections. Zero skips it.",
+            "runs after the detach has let go of the tree lock, re-reads the window under the " +
+            "lock before each correction and makes none if a press has docked it since (#258), " +
+            "and restarts after each of at most 3 corrections. Known limit: a user who resizes " +
+            "the window in place to exactly one of those widths within the watch is " +
+            "\"corrected\" too — sway reports no resize event and nothing over IPC tells a " +
+            "seat's resize from a client's commit. Zero skips it.",
         requires = Flags.within(0L..5_000L),
     )
 

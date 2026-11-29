@@ -16,9 +16,11 @@ import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.coroutineScope
@@ -886,6 +888,97 @@ open class SwayHideTest {
         }
     }
 
+    /**
+     * #258: the settle watch reads the surface unlocked and corrects it under the lock, so a press
+     * can dock the same surface between the two. The press here is made in exactly that gap,
+     * through [SwayWindowManager.beforeSettleCorrection], after a revert the test makes itself:
+     * the window put back at the width it had beside its dock, at the split's position, which is
+     * what a client's late commit looks like. The control is a plain attach on the window at that
+     * same width, with no watch running. The raced press has to give its dock the same share.
+     *
+     * **The revert is repeated until the watch sees it.** Sent as the split collapses, it can be
+     * lost to the client's own commit of the collapsed size, which sway adopts for a floating
+     * window. That was measured: 1 round in 5 at scale 1.5, the window still at 995 when the
+     * detach returned. So it is idempotent (`resize set` and a `move` in one message, which no
+     * reader sees half-done), and the press waits for the last one to have landed.
+     */
+    @Test
+    fun `a press between the settle's read and its correction keeps its share`() = swayTest {
+        store.put(WmFlags.floatingDetachSettleMs, RACE_SETTLE_MS)
+        openSurface("aw-tiled1")
+        val app = openFloatingSurface("aw-float1")
+        val (x, y) = settledGeometryOf(app).split(" ").take(2).map { it.substringAfter("=").toInt() }
+        val full = width(settledGeometryOf(app))
+        val probe = wm.attach(app, dockSpec("aw-dock"), AgentId("agent-1"))
+        val stale = width(settledGeometryOf(app))
+        probe.detach()
+        awaitGone(probe.dockId)
+        settledGeometryOf(app)
+        val revert = revertTo(app, stale, x, y)
+        val restore = revertTo(app, full, x, y)
+
+        command(revert)
+        settledGeometryOf(app)
+        val control = wm.attach(app, dockSpec("aw-dock"), AgentId("agent-1"))
+        val share = width(settledGeometryOf(app)) to width(settledGeometryOf(control.dockId))
+        control.detach()
+        awaitGone(control.dockId)
+        command(restore)
+        assertEquals(full, width(settledGeometryOf(app)), "the window back at its full width")
+
+        val first = wm.attach(app, dockSpec("aw-dock"), AgentId("agent-1"))
+        var pressed: DockHandle? = null
+        detachThroughSeam(app, first, revert, stale) {
+            pressed = wm.attach(app, dockSpec("aw-dock"), AgentId("agent-1"))
+        }
+        val dock = assertNotNull(pressed, "the watch never saw the revert, so nothing pressed")
+        // Since the settle reports instead of raising, sway refusing a grow aimed into the new
+        // split leaves the share untouched and lands here: this is where the race shows.
+        assertEquals(emptyList(), wm.settleFailures.value, "the settle aimed a correction at the new dock")
+        val raced = width(settledGeometryOf(app)) to width(settledGeometryOf(dock.dockId))
+        assertEquals(share, raced, "the share of a dock pressed in the gap: ${workspaceShape()}")
+        dock.detach()
+        awaitGone(dock.dockId)
+    }
+
+    /**
+     * The review of #287: the settle runs after the detach has done its work, so a failure in it,
+     * such as sway refusing a correction for a window the user closed or tiled in between, must
+     * not fail the detach or skip the forget behind it. The failure is injected at the seam, the
+     * one place a test can put it inside the watch. It is reported through
+     * [SwayWindowManager.settleFailures].
+     */
+    @Test
+    fun `a settle that fails still lets the detach succeed and forget`() = swayTest {
+        store.put(WmFlags.floatingDetachSettleMs, RACE_SETTLE_MS)
+        store.put(WmFlags.forgetBindingOnDetach, true)
+        openSurface("aw-tiled1")
+        val app = openFloatingSurface("aw-float1")
+        val (x, y) = settledGeometryOf(app).split(" ").take(2).map { it.substringAfter("=").toInt() }
+        val probe = wm.attach(app, dockSpec("aw-dock"), AgentId("agent-1"))
+        val stale = width(settledGeometryOf(app))
+        probe.detach()
+        awaitGone(probe.dockId)
+        settledGeometryOf(app)
+
+        val dock = wm.attach(app, dockSpec("aw-dock"), AgentId("agent-1"))
+        var reached = false
+        val detached = runCatching {
+            detachThroughSeam(app, dock, revertTo(app, stale, x, y), stale) {
+                reached = true
+                error("injected settle failure")
+            }
+        }
+        assertTrue(reached, "the watch never reached the seam, so nothing was injected")
+        assertNull(detached.exceptionOrNull(), "the detach failed over its settle")
+        assertNull(wm.resolve(app), "the binding was not forgotten")
+        assertEquals(
+            listOf(SettleFailure(app, dock.dockId, "injected settle failure")),
+            wm.settleFailures.value,
+            "and the failure is reported",
+        )
+    }
+
     /** `wm.dock.floating_surface=REFUSE`: the attach fails, saying why, and touches nothing. */
     @Test
     fun `under floating_surface REFUSE a floating surface is refused untouched`() = swayTest {
@@ -963,6 +1056,57 @@ open class SwayHideTest {
             "the detach never collapsed the floating split",
         )
     }
+
+    /**
+     * [app] put at [width] with its left edge at [x],[y]: what a client's late commit looks like
+     * to the settle watch. One message, so no reader sees it half done, and idempotent, so it can
+     * be re-sent.
+     */
+    private fun revertTo(app: SurfaceId, width: Int, x: Int, y: Int) =
+        "[con_id=${app.raw}] resize set width $width px; " +
+            "[con_id=${app.raw}] move absolute position $x px $y px"
+
+    /**
+     * Detaches [dock] from the floating [app], and once the split has collapsed re-sends [revert]
+     * until the settle watch reaches [SwayWindowManager.beforeSettleCorrection], which then runs
+     * [inGap] once. It is re-sent because a revert sent as the split collapses can be lost to the
+     * client's own commit of the collapsed size (1 round in 5 at scale 1.5). [inGap] waits for
+     * the last send to land, so no revert reaches whatever it does to the tree.
+     */
+    private suspend fun detachThroughSeam(
+        app: SurfaceId,
+        dock: DockHandle,
+        revert: String,
+        stale: Int,
+        inGap: suspend () -> Unit,
+    ) {
+        val reverting = CompletableDeferred<Unit>()
+        var reached = false
+        wm.beforeSettleCorrection = {
+            if (!reached) {
+                reached = true
+                reverting.await()
+                inGap()
+            }
+        }
+        try {
+            coroutineScope {
+                val detach = async { dock.detach() }
+                awaitFloatingAlone(app)
+                while (!reached && detach.isActive) {
+                    if (width(geometryOf(app)) != stale) command(revert)
+                    delay(REVERT_RETRY_MS)
+                }
+                reverting.complete(Unit)
+                detach.await()
+            }
+        } finally {
+            wm.beforeSettleCorrection = {}
+        }
+    }
+
+    private fun width(geometry: String): Int =
+        geometry.split(" ")[2].substringAfter("=").toInt()
 
     private fun assertNear(expected: String, actual: String, what: String) {
         fun parse(g: String) = g.split(" ").map { it.substringAfter("=").toInt() }
@@ -1360,6 +1504,10 @@ open class SwayHideTest {
         /** A drag: one move every [DRAG_STEP_MS] for [DRAG_STEPS] steps, about 1.5 s. */
         const val DRAG_STEPS = 60
         const val DRAG_STEP_MS = 25L
+
+        /** The settle window for #258's race: room for a revert lost to the client and re-sent. */
+        const val RACE_SETTLE_MS = 2_000L
+        const val REVERT_RETRY_MS = 20L
 
         /** How far a surface's settled rectangle may move across a cycle, in logical pixels. */
         const val GEOMETRY_SLACK = 2

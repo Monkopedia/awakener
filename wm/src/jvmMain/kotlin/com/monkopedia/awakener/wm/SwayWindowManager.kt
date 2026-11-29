@@ -260,6 +260,16 @@ class SwayWindowManager(
      */
     val busEntriesLeft: StateFlow<List<BusEntryLeft>> = busLeft.asStateFlow()
 
+    private val settleFails = MutableStateFlow<List<SettleFailure>>(emptyList())
+
+    /**
+     * Floating-detach settle watches that failed after their detach had done its work (#258),
+     * oldest first. Reported, never raised: the dock is already down and the window floating
+     * alone, so a correction that could not be made is a size left unrestored, not a failed
+     * detach.
+     */
+    val settleFailures: StateFlow<List<SettleFailure>> = settleFails.asStateFlow()
+
     /**
      * The session every command in this manager rides on, acquiring one if there is none.
      *
@@ -1597,6 +1607,91 @@ class SwayWindowManager(
             pollTree(timeoutMs) { if (tree().find(id.raw) == null) true else null } ?: false
     }
 
+    /** A test's seam (#258): runs between [holdFloatingSize]'s read and its locked correction. */
+    @Volatile
+    internal var beforeSettleCorrection: suspend () -> Unit = {}
+
+    /**
+     * What a detach that collapsed a floating split leaves to watch (#253): [surface], now
+     * floating alone, owed [target] — the split's rectangle — and liable to a late commit of one
+     * of [stale], the widths it was given beside its dock.
+     */
+    private class FloatingSettle(val surface: SurfaceId, val target: Rect, val stale: Set<Int>)
+
+    /**
+     * Puts [settle]'s surface back to its full size if, within [WmFlags.floatingDetachSettleMs],
+     * its client reverts it to the size it had beside the dock (#253).
+     *
+     * The collapse is the one moment the surface becomes a floating window of its own, and sway
+     * resizes a floating window to whatever its client next commits. A client that had not yet
+     * committed the narrower size the split gave it — a detach soon after an attach or a show —
+     * commits it after the collapse, and the window would keep the dock's share of its width lost
+     * for good: #232's loss, met by the detach rather than the hide. Nothing over IPC says when a
+     * client has committed, so this watches the outcome.
+     *
+     * **Only that outcome is corrected, and only its size** (the review of #255). A client can
+     * change its size and never its position, so the one thing put back is a window that is
+     * still where the split was, at its height, and at one of the widths awakener gave it beside
+     * the dock, which is grown back to the split's width from its right edge, so that nothing
+     * moves it. Any other change — the user moving it, dragging it, resizing it — is the user's, and
+     * ends the watch at once, so the settle never fights them. Unlocked between corrections: it
+     * reads the tree the way every reader does, and each correction is its own short edit.
+     */
+    private suspend fun holdFloatingSize(settle: FloatingSettle) {
+        val cfg = config
+        val window = cfg[WmFlags.floatingDetachSettleMs].milliseconds
+        var corrections = 0
+        var held = TimeSource.Monotonic.markNow()
+        while (held.elapsedNow() < window) {
+            val now = floatingRectOf(tree(), settle) ?: return
+            when {
+                now.near(settle.target) -> Unit
+                corrections < SETTLE_CORRECTIONS && now.isStaleOf(settle) -> {
+                    beforeSettleCorrection()
+                    val corrected = treeEdit {
+                        // Read again under the lock (#258): a press can dock the surface between
+                        // the read above and here, and a grow then lands inside its new split.
+                        // Floating alone is what says no split holds it — a docked surface is a
+                        // `con` in one — and the stale width says nobody else has changed it.
+                        val locked = floatingRectOf(tree(), settle)?.takeIf { it.isStaleOf(settle) }
+                            ?: return@treeEdit false
+                        // Grown from its right edge rather than `resize set`, which grows a
+                        // floating window about its centre (measured on 1.12: a 697 → 995
+                        // correction left it 149 px left of the split) and would then need a
+                        // move — one that undoes a user's own move landing between this read
+                        // and the command. Growing moves no edge but the right one.
+                        run(
+                            "[con_id=${settle.surface.raw}] resize grow right " +
+                                "${settle.target.width - locked.width} px",
+                        )
+                        true
+                    }
+                    if (!corrected) return
+                    corrections++
+                    held = TimeSource.Monotonic.markNow()
+                }
+                else -> return
+            }
+            delay(cfg[WmFlags.pollIntervalMs].milliseconds)
+        }
+    }
+
+    /** [settle]'s surface's rectangle while it floats alone, which no split around it does. */
+    private fun floatingRectOf(tree: Node, settle: FloatingSettle): Rect? =
+        tree.find(settle.surface.raw)?.takeIf { it.type == FLOATING_CON }?.rect
+
+    /** Within [GEOMETRY_SLACK] of [other] on every side. */
+    private fun Rect.near(other: Rect): Boolean =
+        maxOf(abs(x - other.x), abs(y - other.y), abs(width - other.width), abs(height - other.height)) <=
+            GEOMETRY_SLACK
+
+    /**
+     * Where [settle]'s split was, at its height and one of its stale widths: a client's revert,
+     * not a user's edit.
+     */
+    private fun Rect.isStaleOf(settle: FloatingSettle): Boolean =
+        settle.stale.any { near(settle.target.copy(width = it)) }
+
     /**
      * Re-reads the tree until [read] answers, or until [timeoutMs] is up.
      *
@@ -1638,74 +1733,6 @@ class SwayWindowManager(
      * Nothing here is the design's forbidden unattended action: this runs only inside a call a
      * caller made, and it ends when that call does.
      */
-    /**
-     * What a detach that collapsed a floating split leaves to watch (#253): [surface], now
-     * floating alone, owed [target] — the split's rectangle — and liable to a late commit of one
-     * of [stale], the widths it was given beside its dock.
-     */
-    private class FloatingSettle(val surface: SurfaceId, val target: Rect, val stale: Set<Int>)
-
-    /**
-     * Puts [settle]'s surface back to its full size if, within [WmFlags.floatingDetachSettleMs],
-     * its client reverts it to the size it had beside the dock (#253).
-     *
-     * The collapse is the one moment the surface becomes a floating window of its own, and sway
-     * resizes a floating window to whatever its client next commits. A client that had not yet
-     * committed the narrower size the split gave it — a detach soon after an attach or a show —
-     * commits it after the collapse, and the window would keep the dock's share of its width lost
-     * for good: #232's loss, met by the detach rather than the hide. Nothing over IPC says when a
-     * client has committed, so this watches the outcome.
-     *
-     * **Only that outcome is corrected, and only its size** (the review of #255). A client can
-     * change its size and never its position, so the one thing put back is a window that is
-     * still where the split was, at its height, and at one of the widths awakener gave it beside
-     * the dock, which is grown back to the split's width from its right edge, so that nothing
-     * moves it. Any other change — the user moving it, dragging it, resizing it — is the user's, and
-     * ends the watch at once, so the settle never fights them. Unlocked between corrections: it
-     * reads the tree the way every reader does, and each correction is its own short edit.
-     */
-    private suspend fun holdFloatingSize(settle: FloatingSettle) {
-        val cfg = config
-        val window = cfg[WmFlags.floatingDetachSettleMs].milliseconds
-        var corrections = 0
-        var held = TimeSource.Monotonic.markNow()
-        while (held.elapsedNow() < window) {
-            val now = tree().find(settle.surface.raw)?.takeIf { it.type == FLOATING_CON }?.rect ?: return
-            when {
-                now.near(settle.target) -> Unit
-                corrections < SETTLE_CORRECTIONS && now.isStaleOf(settle) -> {
-                    treeEdit {
-                        // Grown from its right edge rather than `resize set`, which grows a
-                        // floating window about its centre (measured on 1.12: a 697 → 995
-                        // correction left it 149 px left of the split) and would then need a
-                        // move — one that undoes a user's own move landing between this read
-                        // and the command. Growing moves no edge but the right one.
-                        run(
-                            "[con_id=${settle.surface.raw}] resize grow right " +
-                                "${settle.target.width - now.width} px",
-                        )
-                    }
-                    corrections++
-                    held = TimeSource.Monotonic.markNow()
-                }
-                else -> return
-            }
-            delay(cfg[WmFlags.pollIntervalMs].milliseconds)
-        }
-    }
-
-    /** Within [GEOMETRY_SLACK] of [other] on every side. */
-    private fun Rect.near(other: Rect): Boolean =
-        maxOf(abs(x - other.x), abs(y - other.y), abs(width - other.width), abs(height - other.height)) <=
-            GEOMETRY_SLACK
-
-    /**
-     * Where [settle]'s split was, at its height and one of its stale widths: a client's revert,
-     * not a user's edit.
-     */
-    private fun Rect.isStaleOf(settle: FloatingSettle): Boolean =
-        settle.stale.any { near(settle.target.copy(width = it)) }
-
     private suspend fun <T : Any> pollTree(timeoutMs: Long, read: suspend () -> T?): T? =
         withTimeoutOrNull(timeoutMs) {
             val started = TimeSource.Monotonic.markNow()
@@ -2828,7 +2855,22 @@ class SwayWindowManager(
             }
             // Outside the lock: it is a watch over a window the detach is already done with, and
             // the next press should not queue behind it. Each correction takes the lock itself.
-            settle?.let { holdFloatingSize(it) }
+            //
+            // Best effort, and reported rather than raised (the review of #287): by here the dock
+            // is down and the split collapsed, so the detach has done its work, and a correction
+            // sway refuses — the user closing or tiling the window between the watch's locked
+            // read and its grow — must neither fail it nor skip the forget below.
+            settle?.let { watch ->
+                try {
+                    holdFloatingSize(watch)
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (failure: Exception) {
+                    settleFails.update {
+                        it + SettleFailure(surface, dockId, failure.message ?: failure.toString())
+                    }
+                }
+            }
             // Outside the section for the same reason as attach's bind: the registry is not the
             // tree, and the dock is already down by here.
             if (cfg[WmFlags.forgetBindingOnDetach] && key != null) {
