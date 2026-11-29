@@ -16,6 +16,7 @@ import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -889,41 +890,63 @@ open class SwayHideTest {
     /**
      * #258: the settle watch reads the surface unlocked and corrects it under the lock, so a press
      * can dock the same surface between the two. The press here is made in exactly that gap,
-     * through [SwayWindowManager.beforeSettleCorrection], after a revert the test makes itself —
-     * the right edge pulled back to the width the surface had beside its dock, which is what a
-     * client's late commit looks like. The control is a plain attach on the window at that same
-     * width, with no watch running; the raced press has to give its dock the same share.
+     * through [SwayWindowManager.beforeSettleCorrection], after a revert the test makes itself:
+     * the window put back at the width it had beside its dock, at the split's position, which is
+     * what a client's late commit looks like. The control is a plain attach on the window at that
+     * same width, with no watch running. The raced press has to give its dock the same share.
+     *
+     * **The revert is repeated until the watch sees it.** Sent as the split collapses, it can be
+     * lost to the client's own commit of the collapsed size, which sway adopts for a floating
+     * window. That was measured: 1 round in 5 at scale 1.5, the window still at 995 when the
+     * detach returned. So it is idempotent (`resize set` and a `move` in one message, which no
+     * reader sees half-done), and the press waits for the last one to have landed.
      */
     @Test
     fun `a press between the settle's read and its correction keeps its share`() = swayTest {
+        store.put(WmFlags.floatingDetachSettleMs, RACE_SETTLE_MS)
         openSurface("aw-tiled1")
         val app = openFloatingSurface("aw-float1")
+        val (x, y) = settledGeometryOf(app).split(" ").take(2).map { it.substringAfter("=").toInt() }
         val full = width(settledGeometryOf(app))
         val probe = wm.attach(app, dockSpec("aw-dock"), AgentId("agent-1"))
-        val revert = full - width(settledGeometryOf(app))
+        val stale = width(settledGeometryOf(app))
         probe.detach()
         awaitGone(probe.dockId)
         settledGeometryOf(app)
+        val revert = "[con_id=${app.raw}] resize set width $stale px; " +
+            "[con_id=${app.raw}] move absolute position $x px $y px"
+        val restore = "[con_id=${app.raw}] resize set width $full px; " +
+            "[con_id=${app.raw}] move absolute position $x px $y px"
 
-        command("[con_id=${app.raw}] resize shrink right $revert px")
+        command(revert)
         settledGeometryOf(app)
         val control = wm.attach(app, dockSpec("aw-dock"), AgentId("agent-1"))
         val share = width(settledGeometryOf(app)) to width(settledGeometryOf(control.dockId))
         control.detach()
         awaitGone(control.dockId)
-        command("[con_id=${app.raw}] resize grow right $revert px")
+        command(restore)
         assertEquals(full, width(settledGeometryOf(app)), "the window back at its full width")
 
         val first = wm.attach(app, dockSpec("aw-dock"), AgentId("agent-1"))
+        val reverting = CompletableDeferred<Unit>()
+        var inGap = false
         var pressed: DockHandle? = null
         wm.beforeSettleCorrection = {
-            if (pressed == null) pressed = wm.attach(app, dockSpec("aw-dock"), AgentId("agent-1"))
+            if (!inGap) {
+                inGap = true
+                reverting.await()
+                pressed = wm.attach(app, dockSpec("aw-dock"), AgentId("agent-1"))
+            }
         }
         try {
             coroutineScope {
                 val detach = launch { first.detach() }
                 awaitFloatingAlone(app)
-                command("[con_id=${app.raw}] resize shrink right $revert px")
+                while (!inGap && detach.isActive) {
+                    if (width(geometryOf(app)) != stale) command(revert)
+                    delay(REVERT_RETRY_MS)
+                }
+                reverting.complete(Unit)
                 detach.join()
             }
         } finally {
@@ -1413,6 +1436,10 @@ open class SwayHideTest {
         /** A drag: one move every [DRAG_STEP_MS] for [DRAG_STEPS] steps, about 1.5 s. */
         const val DRAG_STEPS = 60
         const val DRAG_STEP_MS = 25L
+
+        /** The settle window for #258's race: room for a revert lost to the client and re-sent. */
+        const val RACE_SETTLE_MS = 2_000L
+        const val REVERT_RETRY_MS = 20L
 
         /** How far a surface's settled rectangle may move across a cycle, in logical pixels. */
         const val GEOMETRY_SLACK = 2
