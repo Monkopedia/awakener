@@ -260,6 +260,16 @@ class SwayWindowManager(
      */
     val busEntriesLeft: StateFlow<List<BusEntryLeft>> = busLeft.asStateFlow()
 
+    private val settleFails = MutableStateFlow<List<SettleFailure>>(emptyList())
+
+    /**
+     * Floating-detach settle watches that failed after their detach had done its work (#258),
+     * oldest first. Reported, never raised: the dock is already down and the window floating
+     * alone, so a correction that could not be made is a size left unrestored, not a failed
+     * detach.
+     */
+    val settleFailures: StateFlow<List<SettleFailure>> = settleFails.asStateFlow()
+
     /**
      * The session every command in this manager rides on, acquiring one if there is none.
      *
@@ -1597,56 +1607,15 @@ class SwayWindowManager(
             pollTree(timeoutMs) { if (tree().find(id.raw) == null) true else null } ?: false
     }
 
-    /**
-     * Re-reads the tree until [read] answers, or until [timeoutMs] is up.
-     *
-     * **Paced, not spun**, and the pacing is the whole of #49. A loop whose only concession was
-     * `yield()` issued 6,637–11,085 `get_tree` round trips per second against headless sway 1.12,
-     * for 59% of a compositor core and 41% of a client core against a 0.0%/0.0% idle control — so
-     * a 5s deadline that expired cost roughly 33,000 round trips, 200 MB of JSON and 2.9s of
-     * compositor CPU to establish that a dock had not appeared. Every one of those reads is a
-     * full serialisation of the layout tree, and they are issued on the same connection every
-     * other read shares.
-     *
-     * **The obvious hypothesis was tested and refuted, so this is a trade rather than a free
-     * win.** Spinning does not starve the compositor of the time it needs to map the very window
-     * being waited for: over 8 alternated trials the spin detected a dock at a median of 16.5ms
-     * against 26.1ms at a 25ms poll — about 10ms *sooner*. That 10ms is on the hotkey path, which
-     * is why the default keeps it where it is worth having: [WmFlags.pollSpinMs] of unpaced reads
-     * covers the window in which a dock almost always maps, and [WmFlags.pollIntervalMs] takes
-     * over for the long tail, where the reads are buying nothing but heat. Counted at the socket
-     * on the same headless sway 1.12 — see `a dock that never maps costs a paced poll, not a
-     * spin`, which is what does the counting — a 5s deadline that expires costs **1,719** tree
-     * reads at the stock defaults against **~27,500** spun, and 43 against 5,516 over a 1s
-     * deadline paced from the first read.
-     *
-     * Both flags are re-read on every iteration rather than captured, because a wait can outlive
-     * the snapshot it started under the moment anything holds one. That is a property of the
-     * design rather than of today's binary: `:config` has the reload mechanism —
-     * `FileConfigStore.watch` — and nothing calls it, because every entry point is one-shot
-     * (#43). So this is written forward, not against an observed reload. [timeoutMs] is
-     * necessarily read once by the caller: it is the deadline's own definition, and a deadline
-     * that moved while being waited on would not be one.
-     *
-     * **Nothing is coerced here**, deliberately. Each flag declares `Flags.atLeast(0)`, so a
-     * negative is rejected in `Config.of`, reported through `Config.problems`, and resolved by
-     * `wm`-agnostic policy — degraded to the default or clamped, per `config.invalid_value`.
-     * Coercing again at the read site is what #69 removed elsewhere and for the reason that
-     * applies here too: it silently supplies a value the operator did not type while
-     * `awakener-config` reports a clean file.
-     *
-     * Nothing here is the design's forbidden unattended action: this runs only inside a call a
-     * caller made, and it ends when that call does.
-     */
+    /** A test's seam (#258): runs between [holdFloatingSize]'s read and its locked correction. */
+    @Volatile
+    internal var beforeSettleCorrection: suspend () -> Unit = {}
+
     /**
      * What a detach that collapsed a floating split leaves to watch (#253): [surface], now
      * floating alone, owed [target] — the split's rectangle — and liable to a late commit of one
      * of [stale], the widths it was given beside its dock.
      */
-    /** A test's seam (#258): runs between [holdFloatingSize]'s read and its locked correction. */
-    @Volatile
-    internal var beforeSettleCorrection: suspend () -> Unit = {}
-
     private class FloatingSettle(val surface: SurfaceId, val target: Rect, val stale: Set<Int>)
 
     /**
@@ -1723,6 +1692,47 @@ class SwayWindowManager(
     private fun Rect.isStaleOf(settle: FloatingSettle): Boolean =
         settle.stale.any { near(settle.target.copy(width = it)) }
 
+    /**
+     * Re-reads the tree until [read] answers, or until [timeoutMs] is up.
+     *
+     * **Paced, not spun**, and the pacing is the whole of #49. A loop whose only concession was
+     * `yield()` issued 6,637–11,085 `get_tree` round trips per second against headless sway 1.12,
+     * for 59% of a compositor core and 41% of a client core against a 0.0%/0.0% idle control — so
+     * a 5s deadline that expired cost roughly 33,000 round trips, 200 MB of JSON and 2.9s of
+     * compositor CPU to establish that a dock had not appeared. Every one of those reads is a
+     * full serialisation of the layout tree, and they are issued on the same connection every
+     * other read shares.
+     *
+     * **The obvious hypothesis was tested and refuted, so this is a trade rather than a free
+     * win.** Spinning does not starve the compositor of the time it needs to map the very window
+     * being waited for: over 8 alternated trials the spin detected a dock at a median of 16.5ms
+     * against 26.1ms at a 25ms poll — about 10ms *sooner*. That 10ms is on the hotkey path, which
+     * is why the default keeps it where it is worth having: [WmFlags.pollSpinMs] of unpaced reads
+     * covers the window in which a dock almost always maps, and [WmFlags.pollIntervalMs] takes
+     * over for the long tail, where the reads are buying nothing but heat. Counted at the socket
+     * on the same headless sway 1.12 — see `a dock that never maps costs a paced poll, not a
+     * spin`, which is what does the counting — a 5s deadline that expires costs **1,719** tree
+     * reads at the stock defaults against **~27,500** spun, and 43 against 5,516 over a 1s
+     * deadline paced from the first read.
+     *
+     * Both flags are re-read on every iteration rather than captured, because a wait can outlive
+     * the snapshot it started under the moment anything holds one. That is a property of the
+     * design rather than of today's binary: `:config` has the reload mechanism —
+     * `FileConfigStore.watch` — and nothing calls it, because every entry point is one-shot
+     * (#43). So this is written forward, not against an observed reload. [timeoutMs] is
+     * necessarily read once by the caller: it is the deadline's own definition, and a deadline
+     * that moved while being waited on would not be one.
+     *
+     * **Nothing is coerced here**, deliberately. Each flag declares `Flags.atLeast(0)`, so a
+     * negative is rejected in `Config.of`, reported through `Config.problems`, and resolved by
+     * `wm`-agnostic policy — degraded to the default or clamped, per `config.invalid_value`.
+     * Coercing again at the read site is what #69 removed elsewhere and for the reason that
+     * applies here too: it silently supplies a value the operator did not type while
+     * `awakener-config` reports a clean file.
+     *
+     * Nothing here is the design's forbidden unattended action: this runs only inside a call a
+     * caller made, and it ends when that call does.
+     */
     private suspend fun <T : Any> pollTree(timeoutMs: Long, read: suspend () -> T?): T? =
         withTimeoutOrNull(timeoutMs) {
             val started = TimeSource.Monotonic.markNow()
@@ -2845,7 +2855,22 @@ class SwayWindowManager(
             }
             // Outside the lock: it is a watch over a window the detach is already done with, and
             // the next press should not queue behind it. Each correction takes the lock itself.
-            settle?.let { holdFloatingSize(it) }
+            //
+            // Best effort, and reported rather than raised (the review of #287): by here the dock
+            // is down and the split collapsed, so the detach has done its work, and a correction
+            // sway refuses — the user closing or tiling the window between the watch's locked
+            // read and its grow — must neither fail it nor skip the forget below.
+            settle?.let { watch ->
+                try {
+                    holdFloatingSize(watch)
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (failure: Exception) {
+                    settleFails.update {
+                        it + SettleFailure(surface, dockId, failure.message ?: failure.toString())
+                    }
+                }
+            }
             // Outside the section for the same reason as attach's bind: the registry is not the
             // tree, and the dock is already down by here.
             if (cfg[WmFlags.forgetBindingOnDetach] && key != null) {

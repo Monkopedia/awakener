@@ -233,6 +233,22 @@ data class ResidueDisposalFailure(
 }
 
 /**
+ * A floating detach's settle watch (#253) that failed once the detach itself had finished — sway
+ * refusing a correction, or the tree unreadable — recorded instead of failing the detach (#258).
+ */
+data class SettleFailure(
+    /** The surface the watch was restoring. */
+    val surface: SurfaceId,
+    /** The dock whose detach started the watch. */
+    val dock: SurfaceId,
+    /** Why the watch stopped. */
+    val reason: String,
+) {
+    override fun toString(): String =
+        "dock ${dock.raw} came down, but the settle of surface ${surface.raw} failed: $reason"
+}
+
+/**
  * A bus entry a detach's forget left on spanreed's roster — [BusOutcome.StillLive] or
  * [BusOutcome.Failed] — recorded beside [ResidueDisposalFailure] for the same reason (#188): the
  * binding is gone, so no later forget can reach the entry, and this path is the one nobody runs

@@ -20,6 +20,7 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.coroutineScope
@@ -913,10 +914,8 @@ open class SwayHideTest {
         probe.detach()
         awaitGone(probe.dockId)
         settledGeometryOf(app)
-        val revert = "[con_id=${app.raw}] resize set width $stale px; " +
-            "[con_id=${app.raw}] move absolute position $x px $y px"
-        val restore = "[con_id=${app.raw}] resize set width $full px; " +
-            "[con_id=${app.raw}] move absolute position $x px $y px"
+        val revert = revertTo(app, stale, x, y)
+        val restore = revertTo(app, full, x, y)
 
         command(revert)
         settledGeometryOf(app)
@@ -928,35 +927,53 @@ open class SwayHideTest {
         assertEquals(full, width(settledGeometryOf(app)), "the window back at its full width")
 
         val first = wm.attach(app, dockSpec("aw-dock"), AgentId("agent-1"))
-        val reverting = CompletableDeferred<Unit>()
-        var inGap = false
         var pressed: DockHandle? = null
-        wm.beforeSettleCorrection = {
-            if (!inGap) {
-                inGap = true
-                reverting.await()
-                pressed = wm.attach(app, dockSpec("aw-dock"), AgentId("agent-1"))
-            }
-        }
-        try {
-            coroutineScope {
-                val detach = launch { first.detach() }
-                awaitFloatingAlone(app)
-                while (!inGap && detach.isActive) {
-                    if (width(geometryOf(app)) != stale) command(revert)
-                    delay(REVERT_RETRY_MS)
-                }
-                reverting.complete(Unit)
-                detach.join()
-            }
-        } finally {
-            wm.beforeSettleCorrection = {}
+        detachThroughSeam(app, first, revert, stale) {
+            pressed = wm.attach(app, dockSpec("aw-dock"), AgentId("agent-1"))
         }
         val dock = assertNotNull(pressed, "the watch never saw the revert, so nothing pressed")
         val raced = width(settledGeometryOf(app)) to width(settledGeometryOf(dock.dockId))
         assertEquals(share, raced, "the share of a dock pressed in the gap: ${workspaceShape()}")
         dock.detach()
         awaitGone(dock.dockId)
+    }
+
+    /**
+     * The review of #287: the settle runs after the detach has done its work, so a failure in it,
+     * such as sway refusing a correction for a window the user closed or tiled in between, must
+     * not fail the detach or skip the forget behind it. The failure is injected at the seam, the
+     * one place a test can put it inside the watch. It is reported through
+     * [SwayWindowManager.settleFailures].
+     */
+    @Test
+    fun `a settle that fails still lets the detach succeed and forget`() = swayTest {
+        store.put(WmFlags.floatingDetachSettleMs, RACE_SETTLE_MS)
+        store.put(WmFlags.forgetBindingOnDetach, true)
+        openSurface("aw-tiled1")
+        val app = openFloatingSurface("aw-float1")
+        val (x, y) = settledGeometryOf(app).split(" ").take(2).map { it.substringAfter("=").toInt() }
+        val probe = wm.attach(app, dockSpec("aw-dock"), AgentId("agent-1"))
+        val stale = width(settledGeometryOf(app))
+        probe.detach()
+        awaitGone(probe.dockId)
+        settledGeometryOf(app)
+
+        val dock = wm.attach(app, dockSpec("aw-dock"), AgentId("agent-1"))
+        var reached = false
+        val detached = runCatching {
+            detachThroughSeam(app, dock, revertTo(app, stale, x, y), stale) {
+                reached = true
+                error("injected settle failure")
+            }
+        }
+        assertTrue(reached, "the watch never reached the seam, so nothing was injected")
+        assertNull(detached.exceptionOrNull(), "the detach failed over its settle")
+        assertNull(wm.resolve(app), "the binding was not forgotten")
+        assertEquals(
+            listOf(SettleFailure(app, dock.dockId, "injected settle failure")),
+            wm.settleFailures.value,
+            "and the failure is reported",
+        )
     }
 
     /** `wm.dock.floating_surface=REFUSE`: the attach fails, saying why, and touches nothing. */
@@ -1035,6 +1052,54 @@ open class SwayHideTest {
             },
             "the detach never collapsed the floating split",
         )
+    }
+
+    /**
+     * [app] put at [width] with its left edge at [x],[y]: what a client's late commit looks like
+     * to the settle watch. One message, so no reader sees it half done, and idempotent, so it can
+     * be re-sent.
+     */
+    private fun revertTo(app: SurfaceId, width: Int, x: Int, y: Int) =
+        "[con_id=${app.raw}] resize set width $width px; " +
+            "[con_id=${app.raw}] move absolute position $x px $y px"
+
+    /**
+     * Detaches [dock] from the floating [app], and once the split has collapsed re-sends [revert]
+     * until the settle watch reaches [SwayWindowManager.beforeSettleCorrection], which then runs
+     * [inGap] once. It is re-sent because a revert sent as the split collapses can be lost to the
+     * client's own commit of the collapsed size (1 round in 5 at scale 1.5). [inGap] waits for
+     * the last send to land, so no revert reaches whatever it does to the tree.
+     */
+    private suspend fun detachThroughSeam(
+        app: SurfaceId,
+        dock: DockHandle,
+        revert: String,
+        stale: Int,
+        inGap: suspend () -> Unit,
+    ) {
+        val reverting = CompletableDeferred<Unit>()
+        var reached = false
+        wm.beforeSettleCorrection = {
+            if (!reached) {
+                reached = true
+                reverting.await()
+                inGap()
+            }
+        }
+        try {
+            coroutineScope {
+                val detach = async { dock.detach() }
+                awaitFloatingAlone(app)
+                while (!reached && detach.isActive) {
+                    if (width(geometryOf(app)) != stale) command(revert)
+                    delay(REVERT_RETRY_MS)
+                }
+                reverting.complete(Unit)
+                detach.await()
+            }
+        } finally {
+            wm.beforeSettleCorrection = {}
+        }
     }
 
     private fun width(geometry: String): Int =
