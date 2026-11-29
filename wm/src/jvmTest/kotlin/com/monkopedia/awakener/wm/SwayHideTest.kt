@@ -886,6 +886,56 @@ open class SwayHideTest {
         }
     }
 
+    /**
+     * #258: the settle watch reads the surface unlocked and corrects it under the lock, so a press
+     * can dock the same surface between the two. The press here is made in exactly that gap,
+     * through [SwayWindowManager.beforeSettleCorrection], after a revert the test makes itself —
+     * the right edge pulled back to the width the surface had beside its dock, which is what a
+     * client's late commit looks like. The control is a plain attach on the window at that same
+     * width, with no watch running; the raced press has to give its dock the same share.
+     */
+    @Test
+    fun `a press between the settle's read and its correction keeps its share`() = swayTest {
+        openSurface("aw-tiled1")
+        val app = openFloatingSurface("aw-float1")
+        val full = width(settledGeometryOf(app))
+        val probe = wm.attach(app, dockSpec("aw-dock"), AgentId("agent-1"))
+        val revert = full - width(settledGeometryOf(app))
+        probe.detach()
+        awaitGone(probe.dockId)
+        settledGeometryOf(app)
+
+        command("[con_id=${app.raw}] resize shrink right $revert px")
+        settledGeometryOf(app)
+        val control = wm.attach(app, dockSpec("aw-dock"), AgentId("agent-1"))
+        val share = width(settledGeometryOf(app)) to width(settledGeometryOf(control.dockId))
+        control.detach()
+        awaitGone(control.dockId)
+        command("[con_id=${app.raw}] resize grow right $revert px")
+        assertEquals(full, width(settledGeometryOf(app)), "the window back at its full width")
+
+        val first = wm.attach(app, dockSpec("aw-dock"), AgentId("agent-1"))
+        var pressed: DockHandle? = null
+        wm.beforeSettleCorrection = {
+            if (pressed == null) pressed = wm.attach(app, dockSpec("aw-dock"), AgentId("agent-1"))
+        }
+        try {
+            coroutineScope {
+                val detach = launch { first.detach() }
+                awaitFloatingAlone(app)
+                command("[con_id=${app.raw}] resize shrink right $revert px")
+                detach.join()
+            }
+        } finally {
+            wm.beforeSettleCorrection = {}
+        }
+        val dock = assertNotNull(pressed, "the watch never saw the revert, so nothing pressed")
+        val raced = width(settledGeometryOf(app)) to width(settledGeometryOf(dock.dockId))
+        assertEquals(share, raced, "the share of a dock pressed in the gap: ${workspaceShape()}")
+        dock.detach()
+        awaitGone(dock.dockId)
+    }
+
     /** `wm.dock.floating_surface=REFUSE`: the attach fails, saying why, and touches nothing. */
     @Test
     fun `under floating_surface REFUSE a floating surface is refused untouched`() = swayTest {
@@ -963,6 +1013,9 @@ open class SwayHideTest {
             "the detach never collapsed the floating split",
         )
     }
+
+    private fun width(geometry: String): Int =
+        geometry.split(" ")[2].substringAfter("=").toInt()
 
     private fun assertNear(expected: String, actual: String, what: String) {
         fun parse(g: String) = g.split(" ").map { it.substringAfter("=").toInt() }

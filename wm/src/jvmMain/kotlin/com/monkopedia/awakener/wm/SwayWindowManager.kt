@@ -1643,6 +1643,10 @@ class SwayWindowManager(
      * floating alone, owed [target] — the split's rectangle — and liable to a late commit of one
      * of [stale], the widths it was given beside its dock.
      */
+    /** A test's seam (#258): runs between [holdFloatingSize]'s read and its locked correction. */
+    @Volatile
+    internal var beforeSettleCorrection: suspend () -> Unit = {}
+
     private class FloatingSettle(val surface: SurfaceId, val target: Rect, val stale: Set<Int>)
 
     /**
@@ -1670,11 +1674,18 @@ class SwayWindowManager(
         var corrections = 0
         var held = TimeSource.Monotonic.markNow()
         while (held.elapsedNow() < window) {
-            val now = tree().find(settle.surface.raw)?.takeIf { it.type == FLOATING_CON }?.rect ?: return
+            val now = floatingRectOf(tree(), settle) ?: return
             when {
                 now.near(settle.target) -> Unit
                 corrections < SETTLE_CORRECTIONS && now.isStaleOf(settle) -> {
-                    treeEdit {
+                    beforeSettleCorrection()
+                    val corrected = treeEdit {
+                        // Read again under the lock (#258): a press can dock the surface between
+                        // the read above and here, and a grow then lands inside its new split.
+                        // Floating alone is what says no split holds it — a docked surface is a
+                        // `con` in one — and the stale width says nobody else has changed it.
+                        val locked = floatingRectOf(tree(), settle)?.takeIf { it.isStaleOf(settle) }
+                            ?: return@treeEdit false
                         // Grown from its right edge rather than `resize set`, which grows a
                         // floating window about its centre (measured on 1.12: a 697 → 995
                         // correction left it 149 px left of the split) and would then need a
@@ -1682,9 +1693,11 @@ class SwayWindowManager(
                         // and the command. Growing moves no edge but the right one.
                         run(
                             "[con_id=${settle.surface.raw}] resize grow right " +
-                                "${settle.target.width - now.width} px",
+                                "${settle.target.width - locked.width} px",
                         )
+                        true
                     }
+                    if (!corrected) return
                     corrections++
                     held = TimeSource.Monotonic.markNow()
                 }
@@ -1693,6 +1706,10 @@ class SwayWindowManager(
             delay(cfg[WmFlags.pollIntervalMs].milliseconds)
         }
     }
+
+    /** [settle]'s surface's rectangle while it floats alone, which no split around it does. */
+    private fun floatingRectOf(tree: Node, settle: FloatingSettle): Rect? =
+        tree.find(settle.surface.raw)?.takeIf { it.type == FLOATING_CON }?.rect
 
     /** Within [GEOMETRY_SLACK] of [other] on every side. */
     private fun Rect.near(other: Rect): Boolean =
