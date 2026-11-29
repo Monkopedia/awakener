@@ -7,6 +7,7 @@ import com.monkopedia.awakener.registry.DerivedAgentIdentities
 import com.monkopedia.awakener.registry.FileBindingStore
 import java.nio.file.Path
 import java.util.Collections.synchronizedList
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.io.path.createTempDirectory
 import kotlin.test.AfterTest
 import kotlin.test.BeforeTest
@@ -25,7 +26,6 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.isActive
 import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
@@ -1373,17 +1373,31 @@ open class SwayHideTest {
      * handful of milliseconds, and [SwayWindowManager]'s own polling discipline — which exists to
      * stop a *wait* costing thousands of tree reads — would be the wrong instrument here: this one
      * runs for the length of one test body and the reads are the measurement.
+     *
+     * **It ends on a reading requested after [body] returned, and that is #282.** A reading
+     * describes the tree as sway answered it, not as it stood when it reached this list, and on a
+     * loaded host one request can span the whole of the last `show`: answered while the panel was
+     * still hidden, read back as the restore finished. Cancelling the loop then stopped it before
+     * it asked again, so the census closed on a true reading of a moment before the restore it was
+     * meant to close on. Measured on sway 1.11 in a container: the failure CI saw, about 1 run in
+     * 50, with the last reading requested 3.4ms before the body returned and a read taken after it
+     * finding the panel settled. A 40ms sleep in this loop makes it 8 runs in 20, and 0 in 20 with
+     * this fix. So instead of being cancelled the loop is told to take one more reading, and stops
+     * after it — one request, the same bound as every other read here. Every reading it took on
+     * the way still counts toward the census.
      */
     private suspend fun sampling(dock: SurfaceId, body: suspend () -> Unit): List<String> =
         coroutineScope {
             val census = synchronizedList(mutableListOf<String>())
+            val closing = AtomicBoolean(false)
             val connection = sway.connection()
             val sampler = launch(Dispatchers.IO) {
                 connection.use {
-                    while (isActive) {
+                    do {
+                        val last = closing.get()
                         val raw = it.request(I3Ipc.Request.GET_TREE, "")
                         census += frameOf(Json.parseToJsonElement(raw).jsonObject, dock.raw, false)
-                    }
+                    } while (!last)
                 }
             }
             // So the census opens on the state the restore starts from. Without it a sampler that
@@ -1391,7 +1405,8 @@ open class SwayHideTest {
             // for having watched nothing at all, which is the reading this test exists to refuse.
             while (census.isEmpty()) yield()
             body()
-            sampler.cancelAndJoin()
+            closing.set(true)
+            sampler.join()
             census.toList()
         }
 
@@ -1430,11 +1445,26 @@ open class SwayHideTest {
             ?: HIDDEN
     }
 
-    /** The census as the issue reports it: each distinct reading, with how many samples saw it. */
-    private fun report(census: List<String>): String =
-        census.groupingBy { it }.eachCount().entries
+    /**
+     * The census as the issue reports it — each distinct reading, with how many samples saw it —
+     * and then in order, as runs of one reading.
+     *
+     * The order is what tells a failure's causes apart (#282). A count says a third layout was
+     * seen, or that the census ended hidden; only the sequence says whether that hidden run is the
+     * tail of the last `hide` or a panel that went away again after it had settled.
+     */
+    private fun report(census: List<String>): String {
+        val counts = census.groupingBy { it }.eachCount().entries
             .sortedByDescending { it.value }
             .joinToString("\n") { "  ${it.key}  ${it.value} samples" }
+        val runs = census.fold(mutableListOf<Pair<String, Int>>()) { runs, reading ->
+            runs.apply {
+                if (lastOrNull()?.first == reading) set(lastIndex, reading to last().second + 1)
+                else add(reading to 1)
+            }
+        }
+        return counts + "\n  in order:\n" + runs.joinToString("\n") { (reading, n) -> "    ${reading.trim()} x$n" }
+    }
 
     /** The `rect` of the node with [id]. */
     private fun rectOf(node: JsonObject, id: Long): JsonObject? = nodeOf(node, id)?.get("rect")?.jsonObject
