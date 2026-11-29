@@ -932,6 +932,9 @@ open class SwayHideTest {
             pressed = wm.attach(app, dockSpec("aw-dock"), AgentId("agent-1"))
         }
         val dock = assertNotNull(pressed, "the watch never saw the revert, so nothing pressed")
+        // Since the settle reports instead of raising, sway refusing a grow aimed into the new
+        // split leaves the share untouched and lands here: this is where the race shows.
+        assertEquals(emptyList(), wm.settleFailures.value, "the settle aimed a correction at the new dock")
         val raced = width(settledGeometryOf(app)) to width(settledGeometryOf(dock.dockId))
         assertEquals(share, raced, "the share of a dock pressed in the gap: ${workspaceShape()}")
         dock.detach()
